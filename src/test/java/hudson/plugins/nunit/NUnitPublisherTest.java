@@ -1,8 +1,7 @@
 package hudson.plugins.nunit;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.*;
 
 import hudson.FilePath;
 import hudson.Launcher;
@@ -11,6 +10,9 @@ import hudson.tasks.Publisher;
 import hudson.tasks.junit.TestResultAction;
 import hudson.tasks.test.TestResultProjectAction;
 import hudson.util.DescribableList;
+import io.jenkins.plugins.junit.storage.JunitTestResultStorage;
+import io.jenkins.plugins.junit.storage.JunitTestResultStorageConfiguration;
+import io.jenkins.plugins.junit.storage.TestResultImpl;
 import java.io.IOException;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
@@ -18,6 +20,7 @@ import org.jenkinsci.plugins.workflow.job.WorkflowRun;
 import org.junit.jupiter.api.Test;
 import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.JenkinsRule;
+import org.jvnet.hudson.test.SingleFileSCM;
 import org.jvnet.hudson.test.TestBuilder;
 import org.jvnet.hudson.test.WithoutJenkins;
 import org.jvnet.hudson.test.junit.jupiter.WithJenkins;
@@ -253,6 +256,24 @@ class NUnitPublisherTest {
         prj.getPublishersList().add(publisher);
         FreeStyleBuild b = prj.scheduleBuild2(0).get();
         j.assertBuildStatus(Result.UNSTABLE, b);
+    }
+
+    @Test
+    void publishToConfiguredStorage(JenkinsRule j) throws Exception {
+        var storage = mock(JunitTestResultStorage.class);
+        var publisher = mock(JunitTestResultStorage.RemotePublisher.class);
+        when(storage.createRemotePublisher(any())).thenReturn(publisher);
+        when(storage.load(anyString(), anyInt())).thenReturn(mock(TestResultImpl.class));
+        JunitTestResultStorageConfiguration.get().setStorage(storage);
+
+        FreeStyleProject project = j.createFreeStyleProject();
+        project.setScm(new SingleFileSCM("nunit.xml", getClass().getResource("NUnit-failure.xml")));
+        project.getPublishersList().add(new NUnitPublisher("nunit.xml"));
+
+        FreeStyleBuild build = project.scheduleBuild2(0).get();
+        verify(publisher).publish(argThat(result -> result.getTotalCount() == 3 && result.getFailCount() == 1), any());
+        j.assertBuildStatus(Result.UNSTABLE, build);
+        assertNotNull(build.getAction(TestResultAction.class));
     }
 
     @Test
