@@ -5,6 +5,7 @@ import hudson.AbortException;
 import hudson.EnvVars;
 import hudson.Extension;
 import hudson.FilePath;
+import hudson.Functions;
 import hudson.Launcher;
 import hudson.model.AbstractProject;
 import hudson.model.Action;
@@ -186,14 +187,12 @@ public class NUnitPublisher extends Recorder implements Serializable, SimpleBuil
         if (debug) {
             listener.getLogger().println("NUnit publisher running in debug mode.");
         }
-        boolean result;
+        String junitTempReportsDirectoryName = "tempJunitReports" + UUID.randomUUID();
         try {
             EnvVars env = run.getEnvironment(listener);
             String resolvedTestResultsPattern = env.expand(testResultsPattern);
 
             listener.getLogger().println("Recording NUnit tests results");
-            String junitTempReportsDirectoryName =
-                    "tempJunitReports" + UUID.randomUUID().toString();
             NUnitArchiver transformer = new NUnitArchiver(
                     ws.getRemote(),
                     junitTempReportsDirectoryName,
@@ -201,34 +200,27 @@ public class NUnitPublisher extends Recorder implements Serializable, SimpleBuil
                     resolvedTestResultsPattern,
                     new NUnitReportTransformer(),
                     failIfNoResults);
-            result = ws.act(transformer);
 
-            if (result) {
+            if (ws.act(transformer)) {
                 if (skipJUnitArchiver) {
                     listener.getLogger().println("Skipping feeding JUnit reports to JUnitArchiver");
                 } else {
                     recordTestResult(junitTempReportsDirectoryName + "/TEST-*.xml", run, ws, launcher, listener);
                 }
-
-                if (keepJUnitReports) {
-                    listener.getLogger().println("Skipping deletion of temporary JUnit reports.");
-                } else {
-                    ws.child(junitTempReportsDirectoryName).deleteRecursive();
-                }
-            } else {
-                if (this.getFailIfNoResults()) {
-                    // this should only happen if failIfNoResults is true and there are no result files, see
-                    // NUnitArchiver.
-                    run.setResult(Result.FAILURE);
-                }
+            } else if (failIfNoResults) {
+                run.setResult(Result.FAILURE);
             }
         } catch (AbortException e) {
-            // this is used internally to signal issues, so we just rethrow instead of letting the IOException
-            // catch it below.
             throw e;
         } catch (IOException e) {
-            listener.getLogger().println("Error in NUnit processing: " + e.getMessage());
-            throw new AbortException("Could not read the XSL XML file. Please report this issue to the plugin author");
+            Functions.printStackTrace(e, listener.getLogger());
+            throw new AbortException("Failed to publish NUnit test results: " + e.getMessage());
+        } finally {
+            if (keepJUnitReports) {
+                listener.getLogger().println("Skipping deletion of temporary JUnit reports.");
+            } else {
+                ws.child(junitTempReportsDirectoryName).deleteRecursive();
+            }
         }
     }
 

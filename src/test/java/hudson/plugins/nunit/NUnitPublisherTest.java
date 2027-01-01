@@ -17,13 +17,17 @@ import hudson.tasks.junit.TestResultAction;
 import hudson.tasks.test.TestResultProjectAction;
 import hudson.util.DescribableList;
 import io.jenkins.plugins.junit.storage.JunitTestResultStorage;
+import io.jenkins.plugins.junit.storage.JunitTestResultStorage.RemotePublisher;
 import io.jenkins.plugins.junit.storage.JunitTestResultStorageConfiguration;
 import io.jenkins.plugins.junit.storage.TestResultImpl;
 import java.io.IOException;
+import jenkins.util.JenkinsJVM;
 import org.jenkinsci.plugins.workflow.cps.CpsFlowDefinition;
 import org.jenkinsci.plugins.workflow.job.WorkflowJob;
 import org.jenkinsci.plugins.workflow.job.WorkflowRun;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.JenkinsRule;
 import org.jvnet.hudson.test.SingleFileSCM;
@@ -165,6 +169,44 @@ class NUnitPublisherTest {
         prj.getPublishersList().add(publisher);
         FreeStyleBuild b = prj.scheduleBuild2(0).get();
         j.assertBuildStatus(Result.SUCCESS, b);
+        assertNull(b.getAction(TestResultAction.class));
+    }
+
+    @Test
+    void emptyReportKeepsEarlierResults(JenkinsRule j) throws Exception {
+        WorkflowJob job = j.createProject(WorkflowJob.class);
+        FilePath ws = j.jenkins.getWorkspaceFor(job);
+        ws.child("valid.xml").copyFrom(getClass().getResource("NUnit-failure.xml"));
+        ws.child("empty.xml").copyFrom(getClass().getResource("NUnit-issue34452.xml"));
+        job.setDefinition(new CpsFlowDefinition("""
+                node {
+                    nunit testResultsPattern: 'valid.xml'
+                    nunit testResultsPattern: 'empty.xml', failIfNoResults: false
+                }
+                """, true));
+
+        WorkflowRun build = job.scheduleBuild2(0).get();
+        j.assertBuildStatus(Result.UNSTABLE, build);
+        assertEquals(3, build.getAction(TestResultAction.class).getTotalCount());
+    }
+
+    @Test
+    void passingNUnitRespectsSkipMarkingBuildUnstable(JenkinsRule j) throws Exception {
+        WorkflowJob job = j.createProject(WorkflowJob.class);
+        FilePath ws = j.jenkins.getWorkspaceFor(job);
+        ws.child("junit.xml").copyFrom(getClass().getResource("JUnit-failure.xml"));
+        ws.child("nunit.xml").copyFrom(getClass().getResource("NUnit-simple.xml"));
+        job.setDefinition(new CpsFlowDefinition("""
+                node {
+                    junit testResults: 'junit.xml', skipMarkingBuildUnstable: true
+                    nunit testResultsPattern: 'nunit.xml'
+                }
+                """, true));
+
+        WorkflowRun build = j.buildAndAssertSuccess(job);
+        TestResultAction action = build.getAction(TestResultAction.class);
+        assertEquals(5, action.getTotalCount());
+        assertEquals(1, action.getFailCount());
     }
 
     @Test
@@ -264,22 +306,69 @@ class NUnitPublisherTest {
         j.assertBuildStatus(Result.UNSTABLE, b);
     }
 
-    @Test
-    void publishToConfiguredStorage(JenkinsRule j) throws Exception {
+    private FreeStyleProject projectWithExternalStorage(JenkinsRule j, RemotePublisher publisher) throws Exception {
         var storage = mock(JunitTestResultStorage.class);
-        var publisher = mock(JunitTestResultStorage.RemotePublisher.class);
+        var results = mock(TestResultImpl.class);
+        when(results.getFailCount()).thenReturn(1);
         when(storage.createRemotePublisher(any())).thenReturn(publisher);
-        when(storage.load(anyString(), anyInt())).thenReturn(mock(TestResultImpl.class));
+        when(storage.load(anyString(), anyInt())).thenReturn(results);
         JunitTestResultStorageConfiguration.get().setStorage(storage);
 
         FreeStyleProject project = j.createFreeStyleProject();
         project.setScm(new SingleFileSCM("nunit.xml", getClass().getResource("NUnit-failure.xml")));
-        project.getPublishersList().add(new NUnitPublisher("nunit.xml"));
+        return project;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void publishToConfiguredStorage(boolean failBuild, JenkinsRule j) throws Exception {
+        var publisher = mock(RemotePublisher.class);
+        FreeStyleProject project = projectWithExternalStorage(j, publisher);
+        NUnitPublisher nunit = new NUnitPublisher("nunit.xml");
+        nunit.setFailedTestsFailBuild(failBuild);
+        project.getPublishersList().add(nunit);
 
         FreeStyleBuild build = project.scheduleBuild2(0).get();
         verify(publisher).publish(argThat(result -> result.getTotalCount() == 3 && result.getFailCount() == 1), any());
-        j.assertBuildStatus(Result.UNSTABLE, build);
+        j.assertBuildStatus(failBuild ? Result.FAILURE : Result.UNSTABLE, build);
         assertNotNull(build.getAction(TestResultAction.class));
+    }
+
+    @Test
+    void publishToConfiguredStorageOnAgent(JenkinsRule j) throws Exception {
+        FreeStyleProject project = projectWithExternalStorage(j, (result, listener) -> {
+            JenkinsJVM.checkNotJenkinsJVM();
+            listener.getLogger().println("Published " + result.getTotalCount() + " tests on agent");
+        });
+        project.setAssignedNode(j.createOnlineSlave());
+        project.getPublishersList().add(new NUnitPublisher("nunit.xml"));
+
+        FreeStyleBuild build = project.scheduleBuild2(0).get();
+        j.assertBuildStatus(Result.UNSTABLE, build);
+        j.assertLogContains("Published 3 tests on agent", build);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void storageFailureReportsCauseAndRespectsKeepJUnitReports(boolean keepReports, JenkinsRule j) throws Exception {
+        FreeStyleProject project = projectWithExternalStorage(j, (result, listener) -> {
+            throw new IOException("DB is down");
+        });
+        NUnitPublisher nunit = new NUnitPublisher("nunit.xml");
+        if (keepReports) {
+            nunit.setDebug(true);
+            nunit.setKeepJUnitReports(true);
+        }
+        project.getPublishersList().add(nunit);
+
+        FreeStyleBuild build = project.scheduleBuild2(0).get();
+        j.assertBuildStatus(Result.FAILURE, build);
+        assertEquals(
+                keepReports,
+                build.getWorkspace().list().stream()
+                        .anyMatch(path -> path.getName().startsWith("tempJunitReports")));
+        j.assertLogContains("Failed to publish NUnit test results: DB is down", build);
+        j.assertLogContains("java.io.IOException: DB is down", build);
     }
 
     @Test
