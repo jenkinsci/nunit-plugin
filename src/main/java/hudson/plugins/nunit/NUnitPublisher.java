@@ -5,8 +5,8 @@ import hudson.AbortException;
 import hudson.EnvVars;
 import hudson.Extension;
 import hudson.FilePath;
+import hudson.Functions;
 import hudson.Launcher;
-import hudson.Util;
 import hudson.model.AbstractProject;
 import hudson.model.Action;
 import hudson.model.Job;
@@ -17,18 +17,15 @@ import hudson.tasks.BuildStepDescriptor;
 import hudson.tasks.BuildStepMonitor;
 import hudson.tasks.Publisher;
 import hudson.tasks.Recorder;
-import hudson.tasks.junit.TestResult;
+import hudson.tasks.junit.JUnitResultArchiver;
+import hudson.tasks.junit.StdioRetention;
 import hudson.tasks.junit.TestResultAction;
 import hudson.tasks.test.TestResultProjectAction;
-import java.io.File;
 import java.io.IOException;
 import java.io.Serializable;
 import java.util.UUID;
-import jenkins.security.MasterToSlaveCallable;
 import jenkins.tasks.SimpleBuildStep;
 import org.apache.commons.lang3.BooleanUtils;
-import org.apache.tools.ant.DirectoryScanner;
-import org.apache.tools.ant.types.FileSet;
 import org.jenkinsci.Symbol;
 import org.kohsuke.stapler.DataBoundConstructor;
 import org.kohsuke.stapler.DataBoundSetter;
@@ -167,106 +164,20 @@ public class NUnitPublisher extends Recorder implements Serializable, SimpleBuil
         return BuildStepMonitor.NONE;
     }
 
-    /**
-     * Record the test results into the current build.
-     * @param junitFilePattern JUnit file pattern
-     * @param build The current build
-     * @param listener Task listner
-     * @return True or false
-     * @throws InterruptedException InterruptedException
-     * @throws IOException IOException
-     */
-    private boolean recordTestResult(String junitFilePattern, Run<?, ?> build, TaskListener listener, FilePath filePath)
+    private void recordTestResult(
+            String junitFilePattern, Run<?, ?> build, FilePath workspace, Launcher launcher, TaskListener listener)
             throws InterruptedException, IOException {
-        synchronized (build) {
-            TestResultAction existingAction = build.getAction(TestResultAction.class);
-            TestResultAction action;
+        JUnitResultArchiver archiver = new JUnitResultArchiver(junitFilePattern);
+        archiver.setAllowEmptyResults(!failIfNoResults);
+        archiver.setHealthScaleFactor(getHealthScaleFactor());
+        archiver.setStdioRetention(StdioRetention.ALL.name());
+        archiver.setSkipPublishingChecks(true);
+        archiver.perform(build, workspace, launcher, listener);
 
-            final long buildTime = build.getTimestamp().getTimeInMillis();
-
-            TestResult existingTestResults = null;
-            if (existingAction != null) {
-                existingTestResults = existingAction.getResult();
-            }
-            TestResult result = getTestResult(junitFilePattern, build, existingTestResults, buildTime, filePath);
-
-            if (existingAction == null) {
-                action = new TestResultAction(build, result, listener);
-            } else {
-                action = existingAction;
-                action.setResult(result, listener);
-            }
-
-            action.setHealthScaleFactor(getHealthScaleFactor());
-
-            if (this.failIfNoResults
-                    && result.getPassCount() == 0
-                    && result.getFailCount() == 0
-                    && result.getSkipCount() == 0) {
-                listener.getLogger().println("None of the test reports contained any result");
-                build.setResult(Result.FAILURE);
-                return true;
-            }
-
-            if (existingAction == null) {
-                build.addAction(action);
-            }
-
-            if (action.getResult().getFailCount() > 0) {
-                if (failedTestsFailBuild) {
-                    build.setResult(Result.FAILURE);
-                } else {
-                    build.setResult(Result.UNSTABLE);
-                }
-            }
-
-            return true;
+        TestResultAction action = build.getAction(TestResultAction.class);
+        if (failedTestsFailBuild && action != null && action.getFailCount() > 0) {
+            build.setResult(Result.FAILURE);
         }
-    }
-
-    /**
-     * Collect the test results from the files
-     * @param junitFilePattern JUnit file pattern
-     * @param build The current build
-     * @param existingTestResults existing test results to add results to
-     * @param buildTime
-     * @return a test result
-     * @throws IOException IOException
-     * @throws InterruptedException InterruptedException
-     */
-    private TestResult getTestResult(
-            final String junitFilePattern,
-            Run<?, ?> build,
-            final TestResult existingTestResults,
-            final long buildTime,
-            final FilePath filePath)
-            throws IOException, InterruptedException {
-        TestResult result = filePath.act(new MasterToSlaveCallable<TestResult, IOException>() {
-            private static final long serialVersionUID = -8917897415838795523L;
-
-            public TestResult call() throws IOException {
-                FileSet fs = Util.createFileSet(new File(filePath.getRemote()), junitFilePattern);
-                DirectoryScanner ds = fs.getDirectoryScanner();
-
-                String[] files = ds.getIncludedFiles();
-                if (files.length == 0) {
-                    if (failIfNoResults) {
-                        // no test result. Most likely a configuration error or fatal problem
-                        throw new AbortException(
-                                "No test report files were found or the NUnit input XML file contained no tests.");
-                    } else {
-                        return new TestResult();
-                    }
-                }
-                if (existingTestResults == null) {
-                    return new TestResult(buildTime, ds, true, false, null, false);
-                } else {
-                    existingTestResults.parse(buildTime, ds, null);
-                    return existingTestResults;
-                }
-            }
-        });
-        return result;
     }
 
     @Override
@@ -276,14 +187,14 @@ public class NUnitPublisher extends Recorder implements Serializable, SimpleBuil
         if (debug) {
             listener.getLogger().println("NUnit publisher running in debug mode.");
         }
-        boolean result;
+        String junitTempReportsDirectoryName = "tempJunitReports" + UUID.randomUUID();
+        String operation = "process";
+        boolean completed = false;
         try {
             EnvVars env = run.getEnvironment(listener);
             String resolvedTestResultsPattern = env.expand(testResultsPattern);
 
             listener.getLogger().println("Recording NUnit tests results");
-            String junitTempReportsDirectoryName =
-                    "tempJunitReports" + UUID.randomUUID().toString();
             NUnitArchiver transformer = new NUnitArchiver(
                     ws.getRemote(),
                     junitTempReportsDirectoryName,
@@ -291,35 +202,39 @@ public class NUnitPublisher extends Recorder implements Serializable, SimpleBuil
                     resolvedTestResultsPattern,
                     new NUnitReportTransformer(),
                     failIfNoResults);
-            result = ws.act(transformer);
 
-            if (result) {
+            if (ws.act(transformer)) {
                 if (skipJUnitArchiver) {
                     listener.getLogger().println("Skipping feeding JUnit reports to JUnitArchiver");
                 } else {
-                    // Run the JUnit test archiver
-                    recordTestResult(junitTempReportsDirectoryName + "/TEST-*.xml", run, listener, ws);
+                    operation = "publish";
+                    recordTestResult(junitTempReportsDirectoryName + "/TEST-*.xml", run, ws, launcher, listener);
                 }
-
-                if (keepJUnitReports) {
-                    listener.getLogger().println("Skipping deletion of temporary JUnit reports.");
-                } else {
-                    ws.child(junitTempReportsDirectoryName).deleteRecursive();
-                }
-            } else {
-                if (this.getFailIfNoResults()) {
-                    // this should only happen if failIfNoResults is true and there are no result files, see
-                    // NUnitArchiver.
-                    run.setResult(Result.FAILURE);
-                }
+            } else if (failIfNoResults) {
+                run.setResult(Result.FAILURE);
             }
+            completed = true;
         } catch (AbortException e) {
-            // this is used internally to signal issues, so we just rethrow instead of letting the IOException
-            // catch it below.
             throw e;
         } catch (IOException e) {
-            listener.getLogger().println("Error in NUnit processing: " + e.getMessage());
-            throw new AbortException("Could not read the XSL XML file. Please report this issue to the plugin author");
+            Functions.printStackTrace(e, listener.getLogger());
+            throw new AbortException("Failed to " + operation + " NUnit test results: " + e.getMessage());
+        } finally {
+            if (keepJUnitReports) {
+                listener.getLogger().println("Skipping deletion of temporary JUnit reports.");
+            } else {
+                try {
+                    ws.child(junitTempReportsDirectoryName).deleteRecursive();
+                } catch (IOException e) {
+                    listener.getLogger()
+                            .println("Could not delete " + junitTempReportsDirectoryName + ": " + e.getMessage());
+                } catch (InterruptedException e) {
+                    if (completed) {
+                        throw e;
+                    }
+                    Thread.currentThread().interrupt();
+                }
+            }
         }
     }
 
