@@ -188,6 +188,8 @@ public class NUnitPublisher extends Recorder implements Serializable, SimpleBuil
             listener.getLogger().println("NUnit publisher running in debug mode.");
         }
         String junitTempReportsDirectoryName = "tempJunitReports" + UUID.randomUUID();
+        String operation = "process";
+        boolean completed = false;
         try {
             EnvVars env = run.getEnvironment(listener);
             String resolvedTestResultsPattern = env.expand(testResultsPattern);
@@ -205,21 +207,33 @@ public class NUnitPublisher extends Recorder implements Serializable, SimpleBuil
                 if (skipJUnitArchiver) {
                     listener.getLogger().println("Skipping feeding JUnit reports to JUnitArchiver");
                 } else {
+                    operation = "publish";
                     recordTestResult(junitTempReportsDirectoryName + "/TEST-*.xml", run, ws, launcher, listener);
                 }
             } else if (failIfNoResults) {
                 run.setResult(Result.FAILURE);
             }
+            completed = true;
         } catch (AbortException e) {
             throw e;
         } catch (IOException e) {
             Functions.printStackTrace(e, listener.getLogger());
-            throw new AbortException("Failed to publish NUnit test results: " + e.getMessage());
+            throw new AbortException("Failed to " + operation + " NUnit test results: " + e.getMessage());
         } finally {
             if (keepJUnitReports) {
                 listener.getLogger().println("Skipping deletion of temporary JUnit reports.");
             } else {
-                ws.child(junitTempReportsDirectoryName).deleteRecursive();
+                try {
+                    ws.child(junitTempReportsDirectoryName).deleteRecursive();
+                } catch (IOException e) {
+                    listener.getLogger()
+                            .println("Could not delete " + junitTempReportsDirectoryName + ": " + e.getMessage());
+                } catch (InterruptedException e) {
+                    if (completed) {
+                        throw e;
+                    }
+                    Thread.currentThread().interrupt();
+                }
             }
         }
     }

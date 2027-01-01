@@ -5,10 +5,13 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import hudson.AbortException;
+import hudson.EnvVars;
 import hudson.FilePath;
 import hudson.Launcher;
 import hudson.model.*;
@@ -369,6 +372,25 @@ class NUnitPublisherTest {
                         .anyMatch(path -> path.getName().startsWith("tempJunitReports")));
         j.assertLogContains("Failed to publish NUnit test results: DB is down", build);
         j.assertLogContains("java.io.IOException: DB is down", build);
+    }
+
+    @Test
+    @WithoutJenkins
+    void cleanupFailureDoesNotHideProcessingError() throws Exception {
+        var build = mock(FreeStyleBuild.class);
+        var workspace = mock(FilePath.class);
+        var reports = mock(FilePath.class);
+        when(build.getEnvironment(TaskListener.NULL)).thenReturn(new EnvVars());
+        when(workspace.act(any(NUnitArchiver.class))).thenThrow(new IOException("Invalid report"));
+        when(workspace.child(anyString())).thenReturn(reports);
+        doThrow(new IOException("Access denied")).when(reports).deleteRecursive();
+
+        var publisher = new NUnitPublisher("nunit.xml");
+        AbortException failure = assertThrows(
+                AbortException.class,
+                () -> publisher.perform(build, workspace, mock(Launcher.class), TaskListener.NULL));
+        assertEquals("Failed to process NUnit test results: Invalid report", failure.getMessage());
+        verify(reports).deleteRecursive();
     }
 
     @Test
